@@ -12,7 +12,8 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.cvfollow.android"
+        // Own package so it installs NEXT TO the original CV Follow app (different signing key).
+        applicationId = "com.cvfollow.android.hongyi"
         minSdk = 26
         targetSdk = 35
         // Minutes since 2026-01-01, so every build is newer than the last.
