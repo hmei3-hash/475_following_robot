@@ -11,7 +11,7 @@ An ESP32-S3 fuses both and drives the base to stay a set distance behind the use
 
 | Member | Area | Main folders |
 | --- | --- | --- |
-| Hongyi Mei | Radar ranging and tracking (RD-03D) | `firmware/radar/` |
+| Hongyi Mei | Computer vision: pose ranging, owner Re-ID, follow control (radar earlier) | `phone/cvfollow-android/`, `firmware/radar/` |
 | Franklin Fu | Audio: mic array, tone detection | `firmware/audio/` |
 | Rui Kong | Audio: direction finding, signal processing | `firmware/audio/` |
 | Bryan Zhang | 3D modeling, mechanical, motion control | `mechanical/`, `firmware/control/` |
@@ -46,6 +46,7 @@ See [`docs/architecture.md`](docs/architecture.md) and [`docs/interfaces.md`](do
 │   └── common/           Shared types, config, logging
 ├── mechanical/           CAD, 3D-print files, mounting             (Bryan)
 ├── phone/                Tone generator (app or web page)
+│   └── cvfollow-android/ Camera app: pose distance, owner Re-ID, follow mode  (Hongyi)
 ├── vision/               Optional RPi 5 + camera (stretch goal)
 ├── tools/                PC-side scripts: serial logging, plotting
 └── test/                 Test plans and results per module
@@ -71,4 +72,11 @@ See [`docs/architecture.md`](docs/architecture.md) and [`docs/interfaces.md`](do
 
 ## Status
 
-Early planning. Open decisions are tracked in [`docs/decisions.md`](docs/decisions.md).
+Open decisions are tracked in [`docs/decisions.md`](docs/decisions.md).
+
+**Dec 2026 update (vision):** the RD-03D radar was dropped (Nov 19). Distance now comes from the
+camera: a phone on the robot runs [`phone/cvfollow-android/`](phone/cvfollow-android/), which
+measures distance from the person's body size (MoveNet pose, calibrated once with an AprilTag,
+Kalman-filtered), confirms the owner with a Re-ID model, and drives the base over USB serial.
+First distance test (1.5–6.3 m): a constant ~12% scale error; after removing it the error is
+within ±0.09 m. See that folder's README for details and results.
