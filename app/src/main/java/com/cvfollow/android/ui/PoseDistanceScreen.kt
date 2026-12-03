@@ -57,7 +57,7 @@ fun PoseDistanceScreen(onBack: () -> Unit) {
 @Composable
 private fun ColumnScope.PoseDistanceContent() {
     val context = LocalContext.current
-    val host = rememberCameraHost(withVideo = true)
+    val host = rememberCameraHost()
     val calibrationStore = remember { CalibrationStore(context) }
     val profileStore = remember { BodyProfileStore(context) }
     val tagSettings = remember { TagSettingsStore(context).load() }
@@ -92,14 +92,15 @@ private fun ColumnScope.PoseDistanceContent() {
     }
 
     val r by pipeline.result.collectAsStateWithLifecycle()
-    val rec by host.session.recordingInfo.collectAsStateWithLifecycle()
-    val recMessage by host.session.recordingMessage.collectAsStateWithLifecycle()
-    LaunchedEffect(rec) { pipeline.video = rec?.let { it.name to it.startNs } }
+    val rec by pipeline.recording.collectAsStateWithLifecycle()
+    val recMessage by pipeline.recordingMessage.collectAsStateWithLifecycle()
     var recSeconds by remember { mutableStateOf(0L) }
     LaunchedEffect(rec) {
+        val start = android.os.SystemClock.elapsedRealtime()
+        recSeconds = 0
         while (rec != null) {
-            recSeconds = (android.os.SystemClock.elapsedRealtimeNanos() - rec!!.startNs) / 1_000_000_000L
             kotlinx.coroutines.delay(500)
+            recSeconds = (android.os.SystemClock.elapsedRealtime() - start) / 1000
         }
     }
     val cal = r.calibration
@@ -192,18 +193,10 @@ private fun ColumnScope.PoseDistanceContent() {
 
             SettingHeader("Run")
             SettingSwitch(
-                "Record video", rec != null,
-                { on ->
-                    if (on) {
-                        val name = "pose-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                            .format(java.util.Date())
-                        host.session.startRecording(name)
-                    } else {
-                        host.session.stopRecording()
-                    }
-                },
-                note = rec?.location?.let { "Recording to $it" } ?: recMessage
-                    ?: "Camera video, no sound. Turn on Log CSV too: its video_t column lines up with the video.",
+                "Record video + data", rec != null,
+                { on -> if (on) pipeline.startRecording() else pipeline.stopRecording() },
+                note = rec?.let { "Recording $it.mp4 + $it.csv" } ?: recMessage
+                    ?: "Video with skeleton and distances drawn in, plus a CSV of the same name. Saved to Movies/CVFollow.",
             )
             SettingSwitch(
                 "Detect tags every frame", runTags, { runTags = it },

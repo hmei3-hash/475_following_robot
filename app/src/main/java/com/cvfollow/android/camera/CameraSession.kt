@@ -1,6 +1,5 @@
 package com.cvfollow.android.camera
 
-import android.content.ContentValues
 import android.content.Context
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraMetadata
@@ -9,7 +8,6 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.os.Build
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.util.Size
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
@@ -29,17 +27,7 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
-import androidx.camera.video.FallbackStrategy
-import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.MediaStoreOutputOptions
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -73,26 +61,12 @@ data class CaptureStats(
     val videoStabilizationOn: Boolean? = null,
 )
 
-/** A video recording in progress. */
-data class RecordingInfo(
-    /** File name without extension, e.g. "pose-20261202-181500". */
-    val name: String,
-    /** Where it is saved, for the user. */
-    val location: String,
-    /** SystemClock.elapsedRealtimeNanos() when recording actually started (camera frames use this clock). */
-    val startNs: Long,
-)
-
 /**
  * Opens the camera with a [CameraConfig] and streams frames to a preview and to analysis.
  * Changing the camera, lens or resolution reopens the camera; everything else is applied live.
  */
 @OptIn(ExperimentalCamera2Interop::class)
-class CameraSession(
-    private val context: Context,
-    /** Also bind a video use case so [startRecording] works. Costs a third camera stream. */
-    private val withVideo: Boolean = false,
-) {
+class CameraSession(private val context: Context) {
 
     private val _frameStats = MutableStateFlow(FrameStats())
     val frameStats: StateFlow<FrameStats> = _frameStats.asStateFlow()
@@ -110,16 +84,6 @@ class CameraSession(
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
-    private var videoCapture: VideoCapture<Recorder>? = null
-    private var recording: Recording? = null
-
-    private val _recordingInfo = MutableStateFlow<RecordingInfo?>(null)
-    /** Non-null while a video is being recorded. */
-    val recordingInfo: StateFlow<RecordingInfo?> = _recordingInfo.asStateFlow()
-
-    /** Last recording problem (or where the last video was saved). */
-    private val _recordingMessage = MutableStateFlow<String?>(null)
-    val recordingMessage: StateFlow<String?> = _recordingMessage.asStateFlow()
     private var boundKey: BindKey? = null
 
     /** True once a focus lock has been started on the current camera (FocusMode.LOCK). */
@@ -160,60 +124,7 @@ class CameraSession(
         focusLocked = true
     }
 
-    /**
-     * Starts recording camera video (no audio) to Movies/CVFollow (Android 10+) or to the app's
-     * files/videos folder. Returns false if video isn't available. Call from the main thread.
-     */
-    fun startRecording(name: String): Boolean {
-        val vc = videoCapture ?: run {
-            _recordingMessage.value = "Video not available with this camera setup"
-            return false
-        }
-        if (recording != null) return true
-        val pending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/CVFollow")
-            }
-            val opts = MediaStoreOutputOptions.Builder(
-                context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            ).setContentValues(values).build()
-            vc.output.prepareRecording(context, opts) to "Movies/CVFollow/$name.mp4"
-        } else {
-            val dir = java.io.File(context.getExternalFilesDir(null), "videos").apply { mkdirs() }
-            val file = java.io.File(dir, "$name.mp4")
-            vc.output.prepareRecording(context, FileOutputOptions.Builder(file).build()) to file.absolutePath
-        }
-        val (prepared, location) = pending
-        _recordingMessage.value = null
-        recording = prepared.start(ContextCompat.getMainExecutor(context)) { event ->
-            when (event) {
-                is VideoRecordEvent.Start ->
-                    _recordingInfo.value = RecordingInfo(name, location, SystemClock.elapsedRealtimeNanos())
-                is VideoRecordEvent.Finalize -> {
-                    _recordingInfo.value = null
-                    recording = null
-                    _recordingMessage.value = if (event.hasError()) {
-                        "Recording error ${event.error}: ${event.cause?.message ?: ""}"
-                    } else {
-                        "Saved $location"
-                    }
-                }
-                else -> Unit
-            }
-        }
-        return true
-    }
-
-    /** Stops the recording; the file is finished asynchronously (see [recordingMessage]). */
-    fun stopRecording() {
-        recording?.stop()
-        recording = null
-    }
-
     fun release() {
-        stopRecording()
         provider?.unbindAll()
         camera = null
         boundKey = null
@@ -222,10 +133,8 @@ class CameraSession(
 
     private suspend fun bind(owner: LifecycleOwner, previewView: PreviewView, config: CameraConfig) {
         val p = provider()
-        stopRecording()
         p.unbindAll()
         camera = null
-        videoCapture = null
         focusLocked = false
 
         val selector = config.cameraId?.let { id ->
@@ -268,29 +177,6 @@ class CameraSession(
 
         val preview = previewBuilder.build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val analysis = analysisBuilder.build().also { it.setAnalyzer(analysisExecutor, analyzer) }
-
-        if (withVideo) {
-            val recorder = Recorder.Builder()
-                .setQualitySelector(
-                    QualitySelector.from(Quality.HD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)),
-                )
-                .build()
-            val videoBuilder = VideoCapture.Builder(recorder)
-            config.physicalCameraId?.let { pid -> Camera2Interop.Extender(videoBuilder).setPhysicalCameraId(pid) }
-            val video = videoBuilder.build()
-            try {
-                val cam = p.bindToLifecycle(owner, selector, preview, analysis, video)
-                camera = cam
-                videoCapture = video
-                _openCameraId.value = Camera2CameraInfo.from(cam.cameraInfo).cameraId
-                _error.value = null
-                return
-            } catch (e: Exception) {
-                // Some phones can't run preview + analysis + video together: carry on without video.
-                p.unbindAll()
-                _recordingMessage.value = "Video not supported together with analysis: ${e.message}"
-            }
-        }
 
         try {
             val cam = p.bindToLifecycle(owner, selector, preview, analysis)

@@ -6,6 +6,7 @@ import com.cvfollow.android.calibration.BodyCalibrator
 import com.cvfollow.android.calibration.BodyProfile
 import com.cvfollow.android.calibration.CalibrationStatus
 import com.cvfollow.android.calibration.TagObservation
+import com.cvfollow.android.record.OverlayVideoRecorder
 import com.cvfollow.android.tracking.DistanceKalman
 import com.cvfollow.android.tracking.UpdateResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,13 +78,24 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     /** Measurement noise, as a fraction of depth, at keypoint score 1. */
     @Volatile var hipRelSigma = 0.06
     @Volatile var thighRelSigma = 0.08
-    /** Video being recorded (name, start time in elapsedRealtimeNanos), for the CSV's video columns. */
-    @Volatile var video: Pair<String, Long>? = null
+    private var recorder: OverlayVideoRecorder? = null
+    /** Camera timestamp of the first recorded frame; -1 = none yet. */
+    private var videoStartNs = -1L
+
+    /** Name of the video being recorded, or null. */
+    private val _recording = MutableStateFlow<String?>(null)
+    val recording: StateFlow<String?> = _recording.asStateFlow()
+
+    /** Where the last video was saved, or what went wrong. */
+    private val _recordingMessage = MutableStateFlow<String?>(null)
+    val recordingMessage: StateFlow<String?> = _recordingMessage.asStateFlow()
 
     @Volatile private var closed = false
     @Volatile private var wantLog = false
     private var log: BufferedWriter? = null
     private var logName: String? = null
+    /** Video the open CSV was created for (null = opened by the Log CSV switch). */
+    private var logForVideo: String? = null
 
     private var windowStartNs = 0L
     private var framesInWindow = 0
@@ -94,6 +106,30 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     }
 
     fun resetFilter() = synchronized(kalman) { kalman.reset() }
+
+    /**
+     * Starts recording the camera view WITH the skeleton and numbers drawn in. A CSV with the
+     * same name is written alongside (its video_t column = time in the video), unless Log CSV
+     * already has one open, in which case that file gets the video columns.
+     */
+    fun startRecording() {
+        synchronized(frameLock) {
+            if (recorder != null || closed) return
+            val name = "pose-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            recorder = OverlayVideoRecorder(context, name) { msg -> _recordingMessage.value = msg }
+            videoStartNs = -1L
+            _recordingMessage.value = null
+            _recording.value = name
+        }
+    }
+
+    fun stopRecording() {
+        synchronized(frameLock) {
+            recorder?.finish()
+            recorder = null
+            _recording.value = null
+        }
+    }
 
     /** Held for a whole frame, and by [close], so the models are never closed mid-frame. */
     private val frameLock = Any()
@@ -212,6 +248,10 @@ class PosePipeline(private val context: Context) : AutoCloseable {
             logFile = logName,
         )
         writeLog(tNs, result)
+        recorder?.let { rec ->
+            // Convert while the ImageProxy is still open; drawing/encoding happens on the recorder thread.
+            rec.offer(image.toBitmap(), result, prof, tNs, videoT(tNs))
+        }
         _result.value = result
     }
 
@@ -227,10 +267,25 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     }
 
     /** CSV in Android/data/<app>/files/pose-logs/. Opened/closed on the analysis thread. */
+    /** Seconds since the first recorded frame (the first call while recording starts the clock). */
+    private fun videoT(tNs: Long): Double {
+        if (videoStartNs < 0) videoStartNs = tNs
+        return (tNs - videoStartNs) / 1e9
+    }
+
     private fun writeLog(tNs: Long, r: PoseFrameResult) {
-        if (wantLog && log == null) {
+        val rec = recorder
+        val want = wantLog || rec != null
+        // A CSV opened only for an earlier recording must not continue into a new one.
+        if (log != null && !wantLog && logForVideo != rec?.name) {
+            log?.close()
+            log = null
+            logName = null
+        }
+        if (want && log == null) {
+            logForVideo = if (wantLog) null else rec?.name
             val dir = File(context.getExternalFilesDir(null), "pose-logs").apply { mkdirs() }
-            val name = "pose-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".csv"
+            val name = (rec?.name ?: "pose-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())) + ".csv"
             log = File(dir, name).bufferedWriter().also {
                 it.write(
                     "t_ns,rot,tag_z,tag_yaw,hip_norm,hip_score,thigh_norm,thigh_score,knee_deg," +
@@ -239,7 +294,7 @@ class PosePipeline(private val context: Context) : AutoCloseable {
                 )
             }
             logName = name
-        } else if (!wantLog && log != null) {
+        } else if (!want && log != null) {
             log?.close()
             log = null
             logName = null
@@ -257,8 +312,8 @@ class PosePipeline(private val context: Context) : AutoCloseable {
                 f(r.zFilteredM), f(r.zSigmaM), f(r.vFilteredMps),
                 "%.1f".format(Locale.US, r.poseMs), "%.1f".format(Locale.US, r.tagMs),
                 f(prof?.hipWidthM), f(prof?.thighM), f(tagOffsetM),
-                // video_t: seconds into the video (camera frame time and video start share elapsedRealtime).
-                video?.first ?: "", f(video?.let { (tNs - it.second) / 1e9 }),
+                // video_t: seconds into the video; also printed on every video frame.
+                rec?.name ?: "", if (rec != null) f(videoT(tNs)) else "",
             ).joinToString(",") + "\n",
         )
     }
@@ -267,6 +322,9 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     override fun close() {
         synchronized(frameLock) {
             closed = true
+            recorder?.finish()
+            recorder = null
+            _recording.value = null
             tagDetector.close()
             moveNet?.close()
             moveNet = null
