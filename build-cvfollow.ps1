@@ -64,12 +64,13 @@ if (-not (Test-Tflite $model)) {
 }
 Write-Host ("Model OK: {0:N1} MB" -f ((Get-Item $model).Length / 1MB))
 
-# Build (first build also downloads the NDK + CMake for the AprilTag C code: several minutes)
-Step 'Build'
+# Unit tests first, then build (first build also downloads the NDK + CMake for the AprilTag C code)
+# Test report if something fails: app\build\reports\tests\testDebugUnitTest\index.html
+Step 'Unit tests + build'
 Push-Location $Proj
 try {
-    & $gradleBat assembleDebug --console=plain
-    if ($LASTEXITCODE -ne 0) { throw "gradle assembleDebug failed (exit $LASTEXITCODE)" }
+    & $gradleBat testDebugUnitTest assembleDebug --console=plain
+    if ($LASTEXITCODE -ne 0) { throw "gradle failed (exit $LASTEXITCODE). If tests failed, open app\build\reports\tests\testDebugUnitTest\index.html" }
 } finally { Pop-Location }
 
 Step 'Copy APK'

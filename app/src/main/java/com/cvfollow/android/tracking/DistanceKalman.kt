@@ -56,9 +56,9 @@ class DistanceKalman(
             reset()
             return
         }
-        val dt = ((tNs - lastPredictNs) / 1e9).coerceIn(0.0, 0.5)
+        if (tNs <= lastPredictNs) return // same or older frame: nothing to do (and never go back in time)
+        val dt = ((tNs - lastPredictNs) / 1e9).coerceAtMost(0.5)
         lastPredictNs = tNs
-        if (dt == 0.0) return
         z += v * dt
         // P = F P Fᵀ + Q, F = [[1, dt], [0, 1]], Q = σa² [[dt⁴/4, dt³/2], [dt³/2, dt²]]
         val q = accelSigma * accelSigma
