@@ -76,7 +76,7 @@ try {
 Step 'Copy APK'
 New-Item -ItemType Directory -Force $Ota | Out-Null
 $apk = Join-Path $Proj 'app\build\outputs\apk\debug\app-debug.apk'
-Copy-Item $apk (Join-Path $Ota 'cvfollow-latest.apk') -Force
-Write-Host "Copied to $Ota\cvfollow-latest.apk"
+Copy-Item $apk (Join-Path $Ota 'cvfollow-hongyi.apk') -Force
+Write-Host "Copied to $Ota\cvfollow-hongyi.apk"
 Write-Host 'If the server from setup-and-build.ps1 is running, open on the phone:' -ForegroundColor Green
-Write-Host '  http://<laptop IP>:8000/cvfollow-latest.apk' -ForegroundColor Green
+Write-Host '  http://<laptop IP>:8000/cvfollow-hongyi.apk' -ForegroundColor Green
