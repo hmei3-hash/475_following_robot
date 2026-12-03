@@ -57,7 +57,7 @@ fun PoseDistanceScreen(onBack: () -> Unit) {
 @Composable
 private fun ColumnScope.PoseDistanceContent() {
     val context = LocalContext.current
-    val host = rememberCameraHost()
+    val host = rememberCameraHost(withVideo = true)
     val calibrationStore = remember { CalibrationStore(context) }
     val profileStore = remember { BodyProfileStore(context) }
     val tagSettings = remember { TagSettingsStore(context).load() }
@@ -92,6 +92,16 @@ private fun ColumnScope.PoseDistanceContent() {
     }
 
     val r by pipeline.result.collectAsStateWithLifecycle()
+    val rec by host.session.recordingInfo.collectAsStateWithLifecycle()
+    val recMessage by host.session.recordingMessage.collectAsStateWithLifecycle()
+    LaunchedEffect(rec) { pipeline.video = rec?.let { it.name to it.startNs } }
+    var recSeconds by remember { mutableStateOf(0L) }
+    LaunchedEffect(rec) {
+        while (rec != null) {
+            recSeconds = (android.os.SystemClock.elapsedRealtimeNanos() - rec!!.startNs) / 1_000_000_000L
+            kotlinx.coroutines.delay(500)
+        }
+    }
     val cal = r.calibration
 
     Row(Modifier.weight(1f).fillMaxWidth()) {
@@ -103,6 +113,12 @@ private fun ColumnScope.PoseDistanceContent() {
                     .background(Color.Black.copy(alpha = 0.6f)).padding(6.dp),
             ) {
                 val white = MaterialTheme.typography.bodyMedium.copy(color = Color.White)
+                if (rec != null) {
+                    Text(
+                        "● REC %d:%02d".format(recSeconds / 60, recSeconds % 60),
+                        style = MaterialTheme.typography.titleMedium.copy(color = Color(0xFFFF5252)),
+                    )
+                }
                 Text(
                     "%.1f Hz · pose %.0f ms · tag %.0f ms".format(r.rateHz, r.poseMs, r.tagMs),
                     style = MaterialTheme.typography.bodySmall.copy(color = Color.White),
@@ -175,6 +191,20 @@ private fun ColumnScope.PoseDistanceContent() {
             InfoLine("Tag ${tagSettings.family.label}, %.1f cm (change in Tag Detection).".format(tagSettings.tagSizeMeters * 100))
 
             SettingHeader("Run")
+            SettingSwitch(
+                "Record video", rec != null,
+                { on ->
+                    if (on) {
+                        val name = "pose-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                            .format(java.util.Date())
+                        host.session.startRecording(name)
+                    } else {
+                        host.session.stopRecording()
+                    }
+                },
+                note = rec?.location?.let { "Recording to $it" } ?: recMessage
+                    ?: "Camera video, no sound. Turn on Log CSV too: its video_t column lines up with the video.",
+            )
             SettingSwitch(
                 "Detect tags every frame", runTags, { runTags = it },
                 note = "For comparing against the pose estimate. Always on while calibrating.",

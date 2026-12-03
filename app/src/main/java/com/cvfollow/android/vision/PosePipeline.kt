@@ -77,6 +77,8 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     /** Measurement noise, as a fraction of depth, at keypoint score 1. */
     @Volatile var hipRelSigma = 0.06
     @Volatile var thighRelSigma = 0.08
+    /** Video being recorded (name, start time in elapsedRealtimeNanos), for the CSV's video columns. */
+    @Volatile var video: Pair<String, Long>? = null
 
     @Volatile private var closed = false
     @Volatile private var wantLog = false
@@ -233,7 +235,7 @@ class PosePipeline(private val context: Context) : AutoCloseable {
                 it.write(
                     "t_ns,rot,tag_z,tag_yaw,hip_norm,hip_score,thigh_norm,thigh_score,knee_deg," +
                         "z_hip,z_thigh,hip_upd,thigh_upd,kf_z,kf_sigma,kf_v,pose_ms,tag_ms," +
-                        "profile_hip_m,profile_thigh_m,tag_offset_m\n",
+                        "profile_hip_m,profile_thigh_m,tag_offset_m,video,video_t\n",
                 )
             }
             logName = name
@@ -255,6 +257,8 @@ class PosePipeline(private val context: Context) : AutoCloseable {
                 f(r.zFilteredM), f(r.zSigmaM), f(r.vFilteredMps),
                 "%.1f".format(Locale.US, r.poseMs), "%.1f".format(Locale.US, r.tagMs),
                 f(prof?.hipWidthM), f(prof?.thighM), f(tagOffsetM),
+                // video_t: seconds into the video (camera frame time and video start share elapsedRealtime).
+                video?.first ?: "", f(video?.let { (tNs - it.second) / 1e9 }),
             ).joinToString(",") + "\n",
         )
     }

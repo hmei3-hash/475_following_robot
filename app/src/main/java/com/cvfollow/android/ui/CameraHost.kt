@@ -57,12 +57,12 @@ class CameraHost(
  * closes when the calling screen leaves. Call only once the camera permission is granted.
  */
 @Composable
-fun rememberCameraHost(): CameraHost {
+fun rememberCameraHost(withVideo: Boolean = false): CameraHost {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val view = LocalView.current
     val store = remember { CameraConfigStore(context) }
-    val session = remember { CameraSession(context) }
+    val session = remember { CameraSession(context, withVideo) }
     DisposableEffect(Unit) {
         view.keepScreenOn = true
         onDispose {
