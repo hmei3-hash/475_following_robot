@@ -5,3 +5,6 @@ build/
 local.properties
 *.apk
 *.keystore
+
+# Downloaded by build-cvfollow.ps1
+app/src/main/assets/osnet.tflite
