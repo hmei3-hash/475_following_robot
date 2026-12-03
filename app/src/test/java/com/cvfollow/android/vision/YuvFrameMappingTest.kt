@@ -55,4 +55,14 @@ class YuvFrameMappingTest {
         assertEquals(b.uprightToSensorX(10f, 20f), a.uprightToSensorX(10f, 20f), 0f)
         assertEquals(frame(90).uprightToSensorY(10f, 20f), frame(450).uprightToSensorY(10f, 20f), 0f)
     }
+
+    @Test
+    fun sensorToUprightMatchesOverlayMap() {
+        for (rot in listOf(0, 90, 180, 270)) {
+            val f = frame(rot)
+            val (ux, uy) = sensorToUpright(rot, 123f, 456f)
+            assertEquals(ux, f.sensorToUprightX(123f, 456f), 1e-3f)
+            assertEquals(uy, f.sensorToUprightY(123f, 456f), 1e-3f)
+        }
+    }
 }

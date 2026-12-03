@@ -64,6 +64,24 @@ if (-not (Test-Tflite $model)) {
 }
 Write-Host ("Model OK: {0:N1} MB" -f ((Get-Item $model).Length / 1MB))
 
+# OSNet ReID (Qualcomm AI Hub export of osnet_x1_0, MIT licence), for Follow Mode's owner check
+Step 'OSNet ReID model'
+$reid = Join-Path $assets 'osnet.tflite'
+if (-not (Test-Tflite $reid)) {
+    $tmp = Join-Path $env:TEMP 'osnet-dl'
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $zip = Join-Path $tmp 'osnet.zip'
+    Write-Host 'Downloading OSNet (Qualcomm AI Hub) ...'
+    Invoke-WebRequest 'https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/osnet/releases/v0.66.0/osnet-tflite-float.zip' -OutFile $zip -UseBasicParsing
+    Expand-Archive $zip -DestinationPath $tmp -Force
+    $found = Get-ChildItem $tmp -Recurse -Filter *.tflite | Select-Object -First 1
+    if ($found) { Copy-Item $found.FullName $reid -Force }
+    Get-ChildItem $tmp -Recurse | Where-Object { -not $_.PSIsContainer } | ForEach-Object { Write-Host "  zip: $($_.FullName.Substring($tmp.Length)) ($([int]($_.Length/1KB)) KB)" }
+    if (-not (Test-Tflite $reid)) { throw "Could not get osnet.tflite. Download osnet-tflite-float.zip from huggingface.co/qualcomm/OSNet and put the .tflite at $reid" }
+}
+Write-Host ("ReID model OK: {0:N1} MB" -f ((Get-Item $reid).Length / 1MB))
+
 # Unit tests first, then build (first build also downloads the NDK + CMake for the AprilTag C code)
 # Test report if something fails: app\build\reports\tests\testDebugUnitTest\index.html
 Step 'Unit tests + build'

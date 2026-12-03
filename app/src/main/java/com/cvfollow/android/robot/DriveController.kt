@@ -56,6 +56,12 @@ data class DriveStats(
 class DriveController(
     private val link: RobotLink,
     private val rateHz: Double = RobotProtocol.SEND_RATE_HZ,
+    /**
+     * If > 0: send zeros when [setCommand] hasn't been called for this long. For automatic
+     * control (Follow mode), so a stalled camera/analysis thread stops the robot.
+     * 0 = keep sending the last command (manual joystick).
+     */
+    private val commandTimeoutMs: Long = 0,
 ) : AutoCloseable {
 
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
@@ -67,6 +73,9 @@ class DriveController(
 
     @Volatile
     private var command = 0f to 0f
+
+    @Volatile
+    private var commandSetNs = System.nanoTime()
 
     @Volatile
     private var closed = false
@@ -91,13 +100,15 @@ class DriveController(
     /** Forward speed in m/s and turn rate in rad/s (positive = turn left / anticlockwise). */
     fun setCommand(v: Float, w: Float) {
         command = (if (v.isFinite()) v else 0f) to (if (w.isFinite()) w else 0f)
+        commandSetNs = System.nanoTime()
     }
 
     fun stop() = setCommand(0f, 0f)
 
     private fun tick() {
         if (closed) return
-        val (v, w) = command
+        val stale = commandTimeoutMs > 0 && System.nanoTime() - commandSetNs > commandTimeoutMs * 1_000_000L
+        val (v, w) = if (stale) 0f to 0f else command
         val frame = RobotProtocol.encode(v, w)
         try {
             link.write(frame)

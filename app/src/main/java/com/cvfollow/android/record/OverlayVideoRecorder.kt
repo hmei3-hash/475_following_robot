@@ -290,6 +290,17 @@ class OverlayVideoRecorder(
                     )
                 } ?: "profile: not calibrated",
             )
+            r.ownerState?.let { os ->
+                add(
+                    "owner ${os.name}" + (r.ownerSimilarity?.let { " %.2f".format(Locale.US, it) } ?: "") +
+                        "   bearing " + (r.bearingDeg?.let { "%+.0f°".format(Locale.US, it) } ?: "–"),
+                )
+                add(
+                    "${r.followState?.name ?: "–"}  v %+.2f  w %+.2f  %s".format(
+                        Locale.US, r.cmdV, r.cmdW, if (r.armed) "MOTORS" else "shadow",
+                    ),
+                )
+            }
             if (cal.active) {
                 add("CALIBRATING hip ${cal.hipSamples} thigh ${cal.thighSamples} · ${cal.lastReject ?: "sample taken"}")
             }

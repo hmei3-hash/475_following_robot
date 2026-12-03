@@ -72,6 +72,37 @@ class YuvFrame(
         270 -> ux
         else -> uy
     }
+
+    /** Sensor → upright (same map as the on-screen overlays). */
+    fun sensorToUprightX(sx: Float, sy: Float): Float = when (rot) {
+        90 -> height - sy
+        180 -> width - sx
+        270 -> sy
+        else -> sx
+    }
+
+    fun sensorToUprightY(sx: Float, sy: Float): Float = when (rot) {
+        90 -> sx
+        180 -> height - sy
+        270 -> width - sx
+        else -> sy
+    }
+
+    /** RGB (0xRRGGBB) at an UPRIGHT pixel, nearest neighbour; black outside the image. */
+    fun rgbUpright(ux: Float, uy: Float): Int {
+        if (ux < 0 || uy < 0 || ux >= uprightWidth || uy >= uprightHeight) return 0
+        val sx = uprightToSensorX(ux, uy).toInt().coerceIn(0, width - 1)
+        val sy = uprightToSensorY(ux, uy).toInt().coerceIn(0, height - 1)
+        val yy = y.get(sy * yRowStride + sx * yPixelStride).toInt() and 0xFF
+        val cx = sx / 2
+        val cy = sy / 2
+        val uu = (u.get(cy * uRowStride + cx * uPixelStride).toInt() and 0xFF) - 128
+        val vv = (v.get(cy * vRowStride + cx * vPixelStride).toInt() and 0xFF) - 128
+        val r = (yy + 1.402f * vv).toInt().coerceIn(0, 255)
+        val g = (yy - 0.344136f * uu - 0.714136f * vv).toInt().coerceIn(0, 255)
+        val b = (yy + 1.772f * uu).toInt().coerceIn(0, 255)
+        return (r shl 16) or (g shl 8) or b
+    }
 }
 
 /**

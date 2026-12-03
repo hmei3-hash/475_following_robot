@@ -9,6 +9,12 @@ import com.cvfollow.android.calibration.TagObservation
 import com.cvfollow.android.record.OverlayVideoRecorder
 import com.cvfollow.android.tracking.DistanceKalman
 import com.cvfollow.android.tracking.UpdateResult
+import com.cvfollow.android.follow.FollowController
+import com.cvfollow.android.follow.FollowInput
+import com.cvfollow.android.follow.FollowParams
+import com.cvfollow.android.follow.FollowState
+import com.cvfollow.android.follow.OwnerState
+import com.cvfollow.android.follow.OwnerVerifier
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +51,21 @@ data class PoseFrameResult(
     val rateHz: Float = 0f,
     val logFile: String? = null,
     val error: String? = null,
+    // ---- Follow mode (null/empty when it's off)
+    val ownerState: OwnerState? = null,
+    val ownerSimilarity: Double? = null,
+    val enrollCount: Int = 0,
+    val gallerySize: Int = 0,
+    val reidMs: Float = 0f,
+    /** Model shapes, or why ReID isn't available. */
+    val reidInfo: String? = null,
+    /** + = person right of centre, degrees. */
+    val bearingDeg: Double? = null,
+    val followState: FollowState? = null,
+    val cmdV: Double = 0.0,
+    val cmdW: Double = 0.0,
+    /** Commands are going to the motors (not shadow mode). */
+    val armed: Boolean = false,
 )
 
 /**
@@ -134,6 +155,76 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     /** Held for a whole frame, and by [close], so the models are never closed mid-frame. */
     private val frameLock = Any()
 
+    // ------------------------------------------------------------------ follow mode
+    /** Load ReID and check the owner every frame or few. Set by the Follow screen. */
+    @Volatile var followMode = false
+    /** Controller may produce motion (otherwise it outputs OFF / zeros). */
+    @Volatile var followEnabled = false
+    /** Where commands go. null = shadow mode: computed and shown, never sent. */
+    @Volatile var commandSink: ((Float, Float) -> Unit)? = null
+    /** Re-check the owner every this many frames while the track is unbroken. */
+    @Volatile var reidEvery = 3
+    @Volatile var followParams: FollowParams = FollowParams()
+
+    private val owner = OwnerVerifier()
+    private val follow = FollowController()
+    private var reid: ReidEmbedder? = null
+    private var reidError: String? = null
+    private var framesSinceCheck = 0
+    private var missingFrames = 0
+    private var lastBox: PersonBox? = null
+
+    fun startEnroll() = synchronized(frameLock) { owner.startEnroll() }
+    fun cancelEnroll() = synchronized(frameLock) { owner.cancelEnroll() }
+
+    /** Ends enrolment; saves the gallery to [file] if it was kept. */
+    fun finishEnroll(file: java.io.File): Boolean = synchronized(frameLock) {
+        owner.finishEnroll().also { if (it) owner.save(file) }
+    }
+
+    fun loadOwner(file: java.io.File) = synchronized(frameLock) {
+        try { owner.load(file) } catch (_: Exception) { owner.clear() }
+    }
+
+    fun clearOwner(file: java.io.File) = synchronized(frameLock) {
+        owner.clear()
+        file.delete()
+    }
+
+    fun setOwnerThresholds(accept: Double, reject: Double) = synchronized(frameLock) {
+        owner.acceptSim = accept
+        owner.rejectSim = reject
+    }
+
+    fun setReidNormalization(n: ReidNormalization) {
+        reid?.normalization = n
+        pendingNormalization = n
+    }
+
+    @Volatile private var pendingNormalization = ReidNormalization.ZERO_ONE
+
+    /**
+     * Track continuity (OUR LOGIC): has the crop jumped to what may be another person?
+     * Missing for ≥3 frames, a centre jump > half the box height, or a size change beyond
+     * 0.7–1.4× all count as broken, after which the owner must be re-verified.
+     */
+    private fun trackBroken(box: PersonBox?): Boolean {
+        if (box == null) {
+            missingFrames++
+            if (missingFrames >= 3) lastBox = null
+            return missingFrames == 3
+        }
+        val prev = lastBox
+        lastBox = box
+        missingFrames = 0
+        if (prev == null) return true // (re)appeared: could be anyone
+        val dx = (box.left + box.right) / 2 - (prev.left + prev.right) / 2
+        val dy = (box.top + box.bottom) / 2 - (prev.top + prev.bottom) / 2
+        val jump = kotlin.math.hypot(dx, dy) > 0.5f * prev.height
+        val ratio = box.height / prev.height
+        return jump || ratio < 0.7f || ratio > 1.4f
+    }
+
     fun process(image: ImageProxy) {
         synchronized(frameLock) { processLocked(image) }
     }
@@ -215,7 +306,50 @@ class PosePipeline(private val context: Context) : AutoCloseable {
             filtered = if (kalman.isValid(tNs)) Triple(kalman.z, kalman.zSigma, kalman.v) else null
         }
 
-        // 6. Rate.
+        // 6. Follow mode: owner check + control.
+        var reidMs = 0f
+        var bearing: Double? = null
+        var followOut: com.cvfollow.android.follow.FollowOutput? = null
+        val sink = commandSink
+        if (followMode) {
+            val emb = reid ?: if (reidError == null) {
+                try {
+                    ReidEmbedder(context).also { it.normalization = pendingNormalization; reid = it }
+                } catch (e: Exception) {
+                    reidError = "ReID model not loaded: ${e.message}"
+                    null
+                }
+            } else {
+                null
+            }
+            val box = ReidEmbedder.personBox(frame, keypoints, emb?.let { it.inW.toFloat() / it.inH } ?: 0.5f)
+            if (trackBroken(box)) owner.trackBroken()
+            if (emb != null && box != null) {
+                val due = owner.isEnrolling || owner.state != OwnerState.VERIFIED || ++framesSinceCheck >= reidEvery
+                if (due) {
+                    val r0 = System.nanoTime()
+                    val e = emb.embed(frame, box)
+                    reidMs = (System.nanoTime() - r0) / 1e6f
+                    framesSinceCheck = 0
+                    if (owner.isEnrolling) owner.addEnroll(e) else owner.check(e)
+                }
+            }
+            bearing = BodyGeometry.bodyCenter(norm, minKeypointScore)
+                ?.let { BodyGeometry.horizontalBearingDeg(it.x, it.y, image.imageInfo.rotationDegrees) }
+            follow.params = followParams
+            followOut = follow.update(
+                FollowInput(
+                    tNs = tNs,
+                    enabled = followEnabled && !owner.isEnrolling,
+                    ownerVerified = owner.state == OwnerState.VERIFIED,
+                    distanceM = filtered?.first,
+                    bearingDeg = bearing,
+                ),
+            )
+            sink?.invoke(followOut.v.toFloat(), followOut.w.toFloat())
+        }
+
+        // 7. Rate.
         val end = System.nanoTime()
         if (windowStartNs == 0L) windowStartNs = end
         framesInWindow++
@@ -246,6 +380,17 @@ class PosePipeline(private val context: Context) : AutoCloseable {
             tagMs = (t1 - t0) / 1e6f,
             rateHz = rateHz,
             logFile = logName,
+            ownerState = if (followMode) owner.state else null,
+            ownerSimilarity = if (followMode) owner.lastSimilarity else null,
+            enrollCount = owner.enrollCount,
+            gallerySize = owner.gallerySize,
+            reidMs = reidMs,
+            reidInfo = reidError ?: reid?.description,
+            bearingDeg = bearing,
+            followState = followOut?.state,
+            cmdV = followOut?.v ?: 0.0,
+            cmdW = followOut?.w ?: 0.0,
+            armed = followMode && sink != null,
         )
         writeLog(tNs, result)
         recorder?.let { rec ->
@@ -290,7 +435,8 @@ class PosePipeline(private val context: Context) : AutoCloseable {
                 it.write(
                     "t_ns,rot,tag_z,tag_yaw,hip_norm,hip_score,thigh_norm,thigh_score,knee_deg," +
                         "z_hip,z_thigh,hip_upd,thigh_upd,kf_z,kf_sigma,kf_v,pose_ms,tag_ms," +
-                        "profile_hip_m,profile_thigh_m,tag_offset_m,video,video_t\n",
+                        "profile_hip_m,profile_thigh_m,tag_offset_m,video,video_t," +
+                        "owner_state,owner_sim,bearing_deg,follow_state,v_cmd,w_cmd,armed\n",
                 )
             }
             logName = name
@@ -314,6 +460,8 @@ class PosePipeline(private val context: Context) : AutoCloseable {
                 f(prof?.hipWidthM), f(prof?.thighM), f(tagOffsetM),
                 // video_t: seconds into the video; also printed on every video frame.
                 rec?.name ?: "", if (rec != null) f(videoT(tNs)) else "",
+                r.ownerState?.name ?: "", f(r.ownerSimilarity), f(r.bearingDeg), r.followState?.name ?: "",
+                f(r.cmdV), f(r.cmdW), if (r.armed) "1" else "0",
             ).joinToString(",") + "\n",
         )
     }
@@ -322,6 +470,9 @@ class PosePipeline(private val context: Context) : AutoCloseable {
     override fun close() {
         synchronized(frameLock) {
             closed = true
+            commandSink = null
+            reid?.close()
+            reid = null
             recorder?.finish()
             recorder = null
             _recording.value = null

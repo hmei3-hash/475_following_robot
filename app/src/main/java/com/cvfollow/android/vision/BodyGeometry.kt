@@ -86,6 +86,33 @@ object BodyGeometry {
         return LegMeasure(hipNorm, hipScore, thighNorm, thighScore, kneeAngle, hipMid)
     }
 
+    /**
+     * Point to steer at: hip midpoint, else shoulder midpoint (normalised camera coordinates).
+     * null if neither pair is confident.
+     */
+    fun bodyCenter(p: List<NormPoint>, minScore: Float): NormPoint? {
+        for ((a, b) in listOf(Kp.L_HIP to Kp.R_HIP, Kp.L_SHOULDER to Kp.R_SHOULDER)) {
+            if (p[a].score >= minScore && p[b].score >= minScore) {
+                return NormPoint((p[a].x + p[b].x) / 2, (p[a].y + p[b].y) / 2, minOf(p[a].score, p[b].score))
+            }
+        }
+        return null
+    }
+
+    /**
+     * Left/right angle of a normalised point as seen on the upright screen, degrees,
+     * + = right of centre. Same rotation handling as the tag bearing().
+     */
+    fun horizontalBearingDeg(x: Double, y: Double, rotationDegrees: Int): Double {
+        val ux = when (((rotationDegrees % 360) + 360) % 360) {
+            90 -> -y
+            180 -> -x
+            270 -> y
+            else -> x
+        }
+        return Math.toDegrees(kotlin.math.atan(ux))
+    }
+
     /** max() that ignores nulls. */
     fun maxOrNull(a: Double?, b: Double?): Double? = if (a == null) b else if (b == null) a else max(a, b)
 }

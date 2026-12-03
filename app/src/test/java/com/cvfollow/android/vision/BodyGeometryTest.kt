@@ -118,4 +118,29 @@ class BodyGeometryTest {
         assertEquals(0.2, m.thighNorm!!, 1e-12)
         assertNull(m.kneeAngleDeg)
     }
+
+    @Test
+    fun bearingPositiveToTheRightOnScreenForEveryRotation() {
+        val expected = Math.toDegrees(kotlin.math.atan(0.1))
+        // A point 0.1 to the right on the upright screen, expressed in sensor coordinates per rotation
+        // (inverse of the upright map: 0 → (x, y), 90 → (y, −x), 180 → (−x, −y), 270 → (−y, x)).
+        assertEquals(expected, BodyGeometry.horizontalBearingDeg(0.1, 0.0, 0), 1e-9)
+        assertEquals(expected, BodyGeometry.horizontalBearingDeg(0.0, -0.1, 90), 1e-9)
+        assertEquals(expected, BodyGeometry.horizontalBearingDeg(-0.1, 0.0, 180), 1e-9)
+        assertEquals(expected, BodyGeometry.horizontalBearingDeg(0.0, 0.1, 270), 1e-9)
+    }
+
+    @Test
+    fun bodyCenterPrefersHipsThenShoulders() {
+        val hips = skeleton {
+            this[Kp.L_HIP] = NormPoint(-0.1, 0.2, 0.9f); this[Kp.R_HIP] = NormPoint(0.1, 0.2, 0.9f)
+            this[Kp.L_SHOULDER] = NormPoint(-0.1, -0.2, 0.9f); this[Kp.R_SHOULDER] = NormPoint(0.3, -0.2, 0.9f)
+        }
+        assertEquals(0.2, BodyGeometry.bodyCenter(hips, 0.4f)!!.y, 1e-12)
+        val shouldersOnly = skeleton {
+            this[Kp.L_SHOULDER] = NormPoint(-0.1, -0.2, 0.9f); this[Kp.R_SHOULDER] = NormPoint(0.3, -0.2, 0.9f)
+        }
+        assertEquals(0.1, BodyGeometry.bodyCenter(shouldersOnly, 0.4f)!!.x, 1e-12)
+        assertNull(BodyGeometry.bodyCenter(skeleton { }, 0.4f))
+    }
 }

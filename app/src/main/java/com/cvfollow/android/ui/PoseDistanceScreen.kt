@@ -247,7 +247,7 @@ private fun OffsetField(offsetM: Double, onChange: (Double) -> Unit) {
 
 /** Skeleton + tag outlines over the preview. Same frame→screen mapping as TagOverlay. */
 @Composable
-private fun PoseOverlay(r: PoseFrameResult, mirror: Boolean, modifier: Modifier) {
+internal fun PoseOverlay(r: PoseFrameResult, mirror: Boolean, modifier: Modifier, skeletonColor: Color? = null) {
     Canvas(modifier) {
         val fw = r.frameWidth.toFloat()
         val fh = r.frameHeight.toFloat()
@@ -286,7 +286,7 @@ private fun PoseOverlay(r: PoseFrameResult, mirror: Boolean, modifier: Modifier)
             if (kp[a].score >= minScore && kp[b].score >= minScore) {
                 val leg = a >= Kp.L_HIP && b >= Kp.L_HIP
                 drawLine(
-                    if (leg) Color(0xFFFFD740) else Color(0xFF40C4FF),
+                    skeletonColor ?: if (leg) Color(0xFFFFD740) else Color(0xFF40C4FF),
                     map(kp[a].x, kp[a].y), map(kp[b].x, kp[b].y), strokeWidth = if (leg) 6f else 4f,
                 )
             }
