@@ -94,6 +94,31 @@ static void undistort_point(double *u, double *v, double fx, double fy, double c
     *v = y * fy + cy;
 }
 
+// Removes lens distortion from pixel coordinates (x0, y0, x1, y1, ...), same model as the tag
+// corners above, so body keypoints and tags are measured with one lens model.
+JNIEXPORT jfloatArray JNICALL
+Java_com_cvfollow_android_vision_AprilTagNative_undistortPoints(
+        JNIEnv *env, jclass clazz, jfloatArray xy, jdouble fx, jdouble fy, jdouble cx, jdouble cy,
+        jdoubleArray distortion) {
+    const jsize n = (*env)->GetArrayLength(env, xy);
+    double d[5] = {0, 0, 0, 0, 0};
+    if (distortion && (*env)->GetArrayLength(env, distortion) >= 5) {
+        (*env)->GetDoubleArrayRegion(env, distortion, 0, 5, d);
+    }
+    float *pts = malloc(sizeof(float) * (n > 0 ? n : 1));
+    (*env)->GetFloatArrayRegion(env, xy, 0, n, pts);
+    for (jsize i = 0; i + 1 < n; i += 2) {
+        double u = pts[i], v = pts[i + 1];
+        undistort_point(&u, &v, fx, fy, cx, cy, d);
+        pts[i] = (float) u;
+        pts[i + 1] = (float) v;
+    }
+    jfloatArray out = (*env)->NewFloatArray(env, n);
+    if (out && n > 0) (*env)->SetFloatArrayRegion(env, out, 0, n, pts);
+    free(pts);
+    return out;
+}
+
 // Replaces the detection's corners, centre and homography with distortion-free versions so the
 // pose estimate (which assumes a perfect lens) is correct.
 static void undistort_detection(apriltag_detection_t *det, double fx, double fy, double cx,

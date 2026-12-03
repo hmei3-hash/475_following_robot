@@ -1,0 +1,273 @@
+package com.cvfollow.android.vision
+
+import android.content.Context
+import androidx.camera.core.ImageProxy
+import com.cvfollow.android.calibration.BodyCalibrator
+import com.cvfollow.android.calibration.BodyProfile
+import com.cvfollow.android.calibration.CalibrationStatus
+import com.cvfollow.android.calibration.TagObservation
+import com.cvfollow.android.tracking.DistanceKalman
+import com.cvfollow.android.tracking.UpdateResult
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.BufferedWriter
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Everything known after one frame. Depths are along the optical axis, metres. */
+data class PoseFrameResult(
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0,
+    val rotationDegrees: Int = 0,
+    /** Sensor-frame pixels, as in the image (distorted), for drawing. */
+    val keypoints: List<Keypoint> = emptyList(),
+    val tags: List<TagDetection> = emptyList(),
+    val leg: LegMeasure? = null,
+    /** The tag used as ground truth this frame (best one), and its depth/yaw. */
+    val tagDepthM: Double? = null,
+    val tagYawDeg: Double? = null,
+    /** Depth from hip width / thigh length using the saved profile. */
+    val zHipM: Double? = null,
+    val zThighM: Double? = null,
+    val hipUpdate: UpdateResult? = null,
+    val thighUpdate: UpdateResult? = null,
+    /** Kalman output; null when not valid. */
+    val zFilteredM: Double? = null,
+    val zSigmaM: Double? = null,
+    val vFilteredMps: Double? = null,
+    val calibration: CalibrationStatus = CalibrationStatus(),
+    val poseMs: Float = 0f,
+    val tagMs: Float = 0f,
+    val rateHz: Float = 0f,
+    val logFile: String? = null,
+    val error: String? = null,
+)
+
+/**
+ * Per frame: AprilTag (optional) + MoveNet → undistort leg keypoints → hip width / thigh in
+ * normalised units → (calibrating) samples against the tag depth, or (calibrated) depth via the
+ * profile → Kalman. Call [process] on the camera analysis thread; settings from any thread.
+ */
+class PosePipeline(private val context: Context) : AutoCloseable {
+    private val _result = MutableStateFlow(PoseFrameResult())
+    val result: StateFlow<PoseFrameResult> = _result.asStateFlow()
+
+    private val tagDetector = AprilTagDetector()
+    private var moveNet: MoveNet? = null
+    private var moveNetError: String? = null
+    private val kalman = DistanceKalman()
+    val calibrator = BodyCalibrator()
+
+    @Volatile var intrinsicsProvider: (Int, Int) -> Intrinsics = { w, h ->
+        val f = w / 2.0 / kotlin.math.tan(Math.toRadians(35.0))
+        Intrinsics(f, f, w / 2.0, h / 2.0)
+    }
+    var tagSettings: DetectorSettings
+        get() = tagDetector.settings
+        set(value) { tagDetector.settings = value }
+    @Volatile var tagSizeMeters = 0.15
+    @Volatile var tagOffsetM = 0.08
+    @Volatile var profile: BodyProfile? = null
+    /** Run AprilTag every frame (always on while calibrating). Costs ~10-30 ms/frame. */
+    @Volatile var runTags = true
+    @Volatile var minKeypointScore = 0.4f
+    /** Measurement noise, as a fraction of depth, at keypoint score 1. */
+    @Volatile var hipRelSigma = 0.06
+    @Volatile var thighRelSigma = 0.08
+
+    @Volatile private var closed = false
+    @Volatile private var wantLog = false
+    private var log: BufferedWriter? = null
+    private var logName: String? = null
+
+    private var windowStartNs = 0L
+    private var framesInWindow = 0
+    private var rateHz = 0f
+
+    fun setLogging(on: Boolean) {
+        wantLog = on
+    }
+
+    fun resetFilter() = synchronized(kalman) { kalman.reset() }
+
+    /** Held for a whole frame, and by [close], so the models are never closed mid-frame. */
+    private val frameLock = Any()
+
+    fun process(image: ImageProxy) {
+        synchronized(frameLock) { processLocked(image) }
+    }
+
+    private fun processLocked(image: ImageProxy) {
+        if (closed) return
+        val net = moveNet ?: try {
+            MoveNet(context).also { moveNet = it }
+        } catch (e: Exception) {
+            moveNetError = "MoveNet failed to load: ${e.message}"
+            _result.value = PoseFrameResult(error = moveNetError)
+            return
+        }
+        val tNs = image.imageInfo.timestamp
+        val p = image.planes
+        val frame = YuvFrame(
+            image.width, image.height, image.imageInfo.rotationDegrees,
+            p[0].buffer, p[0].rowStride, p[0].pixelStride,
+            p[1].buffer, p[1].rowStride, p[1].pixelStride,
+            p[2].buffer, p[2].rowStride, p[2].pixelStride,
+        )
+        val k = intrinsicsProvider(image.width, image.height)
+
+        // 1. AprilTag (ground truth for calibration and for checking the estimate).
+        val t0 = System.nanoTime()
+        val calibrating = calibrator.status().active
+        val tags = if ((runTags || calibrating) && p[0].pixelStride == 1) {
+            try {
+                tagDetector.detect(p[0].buffer, image.width, image.height, p[0].rowStride, k, tagSizeMeters)
+            } catch (e: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val best = tags.filter { it.tz.isFinite() }.maxByOrNull { it.decisionMargin }
+
+        // 2. MoveNet.
+        val t1 = System.nanoTime()
+        val (keypoints, _) = net.detect(frame)
+        val t2 = System.nanoTime()
+
+        // 3. Undistort all keypoints, then normalise.
+        val norm = undistortAndNormalize(keypoints, k)
+        val leg = BodyGeometry.measure(norm, minKeypointScore)
+
+        // 4. Calibration sample.
+        val tagObs = best?.let {
+            TagObservation(
+                depthM = it.tz.toDouble(),
+                yawDeg = it.bearing(image.imageInfo.rotationDegrees).tagYawDeg.toDouble(),
+                hamming = it.hamming,
+                decisionMargin = it.decisionMargin,
+                // Tag centre is already undistorted by the native detector.
+                centerX = (it.centerX - k.cx) / k.fx,
+                centerY = (it.centerY - k.cy) / k.fy,
+            )
+        }
+        calibrator.offer(tagObs, leg, tagOffsetM)
+
+        // 5. Depth from the profile, then Kalman.
+        val prof = profile
+        val zHip = prof?.let { leg.hipNorm?.let { n -> BodyGeometry.depthFrom(it.hipWidthM, n) } }
+        val zThigh = prof?.thighM?.let { t -> leg.thighNorm?.let { n -> BodyGeometry.depthFrom(t, n) } }
+        var hipUpd: UpdateResult? = null
+        var thighUpd: UpdateResult? = null
+        var filtered: Triple<Double, Double, Double>? = null
+        synchronized(kalman) {
+            kalman.predict(tNs)
+            // Nearer estimate first: it's the more trustworthy one (see DistanceKalman doc).
+            val meas = listOfNotNull(
+                zHip?.let { Triple(it, hipRelSigma * it / leg.hipScore, true) },
+                zThigh?.let { Triple(it, thighRelSigma * it / leg.thighScore, false) },
+            ).sortedBy { it.first }
+            for ((z, sigma, isHip) in meas) {
+                val r = kalman.update(z, sigma, tNs)
+                if (isHip) hipUpd = r else thighUpd = r
+            }
+            filtered = if (kalman.isValid(tNs)) Triple(kalman.z, kalman.zSigma, kalman.v) else null
+        }
+
+        // 6. Rate.
+        val end = System.nanoTime()
+        if (windowStartNs == 0L) windowStartNs = end
+        framesInWindow++
+        if (end - windowStartNs >= 1_000_000_000L) {
+            rateHz = framesInWindow * 1e9f / (end - windowStartNs)
+            framesInWindow = 0
+            windowStartNs = end
+        }
+
+        val result = PoseFrameResult(
+            frameWidth = image.width,
+            frameHeight = image.height,
+            rotationDegrees = image.imageInfo.rotationDegrees,
+            keypoints = keypoints,
+            tags = tags,
+            leg = leg,
+            tagDepthM = tagObs?.depthM,
+            tagYawDeg = tagObs?.yawDeg,
+            zHipM = zHip,
+            zThighM = zThigh,
+            hipUpdate = hipUpd,
+            thighUpdate = thighUpd,
+            zFilteredM = filtered?.first,
+            zSigmaM = filtered?.second,
+            vFilteredMps = filtered?.third,
+            calibration = calibrator.status(),
+            poseMs = (t2 - t1) / 1e6f,
+            tagMs = (t1 - t0) / 1e6f,
+            rateHz = rateHz,
+            logFile = logName,
+        )
+        writeLog(tNs, result)
+        _result.value = result
+    }
+
+    private fun undistortAndNormalize(kps: List<Keypoint>, k: Intrinsics): List<NormPoint> {
+        val xy = FloatArray(kps.size * 2)
+        kps.forEachIndexed { i, p -> xy[2 * i] = p.x; xy[2 * i + 1] = p.y }
+        val und = if (k.distortion.any { it != 0.0 }) {
+            AprilTagNative.undistortPoints(xy, k.fx, k.fy, k.cx, k.cy, k.distortion)
+        } else {
+            xy
+        }
+        return kps.mapIndexed { i, p -> BodyGeometry.normalize(und[2 * i], und[2 * i + 1], p.score, k) }
+    }
+
+    /** CSV in Android/data/<app>/files/pose-logs/. Opened/closed on the analysis thread. */
+    private fun writeLog(tNs: Long, r: PoseFrameResult) {
+        if (wantLog && log == null) {
+            val dir = File(context.getExternalFilesDir(null), "pose-logs").apply { mkdirs() }
+            val name = "pose-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".csv"
+            log = File(dir, name).bufferedWriter().also {
+                it.write(
+                    "t_ns,rot,tag_z,tag_yaw,hip_norm,hip_score,thigh_norm,thigh_score,knee_deg," +
+                        "z_hip,z_thigh,hip_upd,thigh_upd,kf_z,kf_sigma,kf_v,pose_ms,tag_ms," +
+                        "profile_hip_m,profile_thigh_m,tag_offset_m\n",
+                )
+            }
+            logName = name
+        } else if (!wantLog && log != null) {
+            log?.close()
+            log = null
+            logName = null
+        }
+        val w = log ?: return
+        fun f(v: Double?) = v?.let { "%.4f".format(Locale.US, it) } ?: ""
+        val leg = r.leg
+        val prof = profile
+        w.write(
+            listOf(
+                tNs.toString(), r.rotationDegrees.toString(), f(r.tagDepthM), f(r.tagYawDeg),
+                f(leg?.hipNorm), "%.3f".format(Locale.US, leg?.hipScore ?: 0f),
+                f(leg?.thighNorm), "%.3f".format(Locale.US, leg?.thighScore ?: 0f), f(leg?.kneeAngleDeg),
+                f(r.zHipM), f(r.zThighM), r.hipUpdate?.name ?: "", r.thighUpdate?.name ?: "",
+                f(r.zFilteredM), f(r.zSigmaM), f(r.vFilteredMps),
+                "%.1f".format(Locale.US, r.poseMs), "%.1f".format(Locale.US, r.tagMs),
+                f(prof?.hipWidthM), f(prof?.thighM), f(tagOffsetM),
+            ).joinToString(",") + "\n",
+        )
+    }
+
+    /** Call when the camera stops (screen closed). Safe to call from any thread after frames stop. */
+    override fun close() {
+        synchronized(frameLock) {
+            closed = true
+            tagDetector.close()
+            moveNet?.close()
+            moveNet = null
+            log?.close()
+            log = null
+        }
+    }
+}

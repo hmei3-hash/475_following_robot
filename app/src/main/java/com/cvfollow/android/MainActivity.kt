@@ -18,6 +18,7 @@ import com.cvfollow.android.ui.CameraSetupScreen
 import com.cvfollow.android.ui.HomeScreen
 import com.cvfollow.android.ui.RobotControlScreen
 import com.cvfollow.android.ui.CvFollowTheme
+import com.cvfollow.android.ui.PoseDistanceScreen
 import com.cvfollow.android.ui.TagDetectionScreen
 
 class MainActivity : ComponentActivity() {
@@ -39,6 +40,7 @@ enum class Screen(val title: String, val description: String, val ready: Boolean
     CameraReport("Camera Report", "List every camera the phone exposes, to share for troubleshooting", true),
     Calibration("Camera Calibration", "Check or measure the camera values used for distance", false),
     TagDetection("Tag Detection", "Live AprilTag detection with distance and angle", true),
+    PoseDistance("Pose Distance", "MoveNet body keypoints; calibrate with the tag, then distance from hips/thighs", true),
     RobotControl("Robot Control", "Connect over USB serial and drive manually", true),
     FollowMode("Follow Mode", "Follow a tag at a set distance", false),
 }
@@ -53,6 +55,7 @@ private fun App() {
         Screen.CameraSetup -> CameraSetupScreen(onBack = goHome)
         Screen.CameraReport -> CameraReportScreen(onBack = goHome)
         Screen.TagDetection -> TagDetectionScreen(onBack = goHome)
+        Screen.PoseDistance -> PoseDistanceScreen(onBack = goHome)
         Screen.RobotControl -> RobotControlScreen(onBack = goHome)
         // Screens that aren't built yet can't be opened from the menu.
         else -> HomeScreen(onOpen = { screen = it })

@@ -108,6 +108,17 @@ object AprilTagNative {
         cy: Double,
         distortion: DoubleArray?,
     ): FloatArray
+
+    /** Lens-distortion removal for arbitrary pixels (x0, y0, x1, y1, ...), OpenCV k1 k2 p1 p2 k3. */
+    @JvmStatic
+    external fun undistortPoints(
+        xy: FloatArray,
+        fx: Double,
+        fy: Double,
+        cx: Double,
+        cy: Double,
+        distortion: DoubleArray,
+    ): FloatArray
 }
 
 data class DetectorSettings(
